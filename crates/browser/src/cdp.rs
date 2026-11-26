@@ -12,10 +12,10 @@
 //! auditable against puppeteer's source.
 //!
 //! Everything here is synchronous: one websocket, one thread; events that
-//! arrive while a command is in flight are queued and drained by the page
-//! state machine after every call.
+//! arrive while a command is in flight are handled by the page state machine
+//! as they come, and the rest are swept up after every call.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -32,6 +32,10 @@ use tungstenite::{Message, WebSocket};
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// puppeteer's per-command `protocolTimeout` (180 s).
 const PROTOCOL_TIMEOUT: Duration = Duration::from_secs(180);
+/// How many distinct uncaught errors a page keeps: the scan reports a few
+/// per kind (`SCRIPT_ERROR_CAP` in lib.rs), and a page that throws a new
+/// message every tick must not grow the list without bound (issue #1253).
+const PAGE_ERROR_CAP: usize = 50;
 /// How long a screenshot of an attached page may take. A window that paints
 /// no frames (hidden on some systems) never answers one, and the scan of
 /// someone else's app should not sit on it for the protocol timeout.
@@ -165,6 +169,25 @@ impl Browser {
         user_args: &[String],
         dangerous_no_sandbox: bool,
     ) -> CdpResult<Browser> {
+        Self::launch_inner(executable, user_args, dangerous_no_sandbox, None)
+    }
+
+    /// Launch and cap all subsequent CDP operations at one job deadline.
+    pub fn launch_until(
+        executable: &std::path::Path,
+        user_args: &[String],
+        dangerous_no_sandbox: bool,
+        deadline: Instant,
+    ) -> CdpResult<Browser> {
+        Self::launch_inner(executable, user_args, dangerous_no_sandbox, Some(deadline))
+    }
+
+    fn launch_inner(
+        executable: &std::path::Path,
+        user_args: &[String],
+        dangerous_no_sandbox: bool,
+        deadline: Option<Instant>,
+    ) -> CdpResult<Browser> {
         let mut args = default_chrome_args(user_args, dangerous_no_sandbox);
         args.push("--remote-debugging-port=0".to_string());
         let stamp = std::time::SystemTime::now()
@@ -174,14 +197,21 @@ impl Browser {
         let user_data_dir = reserve_profile(&std::env::temp_dir(), stamp)?;
         args.push(format!("--user-data-dir={}", user_data_dir.display()));
 
-        let mut child = match Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
+            .stderr(Stdio::piped());
+        // Chrome leads its own process group, so the signal reaper can end
+        // its helpers with it (crate::reaper).
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = match command.spawn() {
+            Ok(c) => {
+                crate::reaper::register(c.id(), user_data_dir.clone());
+                c
+            }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&user_data_dir);
                 return Err(CdpError::new(format!(
@@ -210,10 +240,12 @@ impl Browser {
         let started = Instant::now();
         let mut collected = String::new();
         let ws_url = loop {
-            let remaining = LAUNCH_TIMEOUT.saturating_sub(started.elapsed());
+            let remaining = LAUNCH_TIMEOUT.saturating_sub(started.elapsed())
+                .min(deadline.map_or(LAUNCH_TIMEOUT, |d| d.saturating_duration_since(Instant::now())));
             if remaining.is_zero() {
                 let _ = child.kill();
                 let _ = child.wait();
+                crate::reaper::unregister(child.id());
                 let _ = std::fs::remove_dir_all(&user_data_dir);
                 return Err(CdpError::new(format!(
                     "Timed out after {} ms while waiting for the WS endpoint URL to appear in stdout!",
@@ -230,7 +262,9 @@ impl Browser {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if deadline.is_some() { let _ = child.kill(); }
                     let _ = child.wait();
+                    crate::reaper::unregister(child.id());
                     let _ = std::fs::remove_dir_all(&user_data_dir);
                     return Err(CdpError::new(format!(
                         "Failed to launch the browser process!{}",
@@ -248,6 +282,7 @@ impl Browser {
                     collected.push_str(&line);
                     collected.push('\n');
                 }
+                crate::reaper::unregister(child.id());
                 let _ = std::fs::remove_dir_all(&user_data_dir);
                 return Err(CdpError::new(format!(
                     "Failed to launch the browser process! (exit {status}){}",
@@ -259,15 +294,17 @@ impl Browser {
                 )));
             }
         };
-        let mut conn = match Connection::connect(&ws_url, LAUNCH_TIMEOUT) {
+        let mut conn = match Connection::connect(&ws_url, deadline.map_or(LAUNCH_TIMEOUT, |d| d.saturating_duration_since(Instant::now()))) {
             Ok(c) => c,
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                crate::reaper::unregister(child.id());
                 let _ = std::fs::remove_dir_all(&user_data_dir);
                 return Err(e);
             }
         };
+        conn.deadline = deadline;
         // A fresh profile loads its cookie store on the first request that
         // needs it, and every page request waits for that load. On Windows the
         // load (an encrypted SQLite store) takes 1 to 5 s and has taken over
@@ -454,6 +491,7 @@ impl Drop for Browser {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            crate::reaper::unregister(child.id());
         }
         if let Some(dir) = self.user_data_dir.as_ref() {
             let _ = std::fs::remove_dir_all(dir);
@@ -471,16 +509,24 @@ struct OriginAuth {
     header: String,
 }
 
-/// One websocket to the browser; JSON-RPC ids and an event queue.
+/// One websocket to the browser, and its JSON-RPC ids.
 struct Connection {
     ws: WebSocket<TcpStream>,
     next_id: u64,
-    events: VecDeque<Value>,
     auth: Option<OriginAuth>,
+    deadline: Option<Instant>,
+}
+
+/// What [`Connection::next`] read: the awaited reply's result, or an event
+/// that arrived ahead of it.
+enum Reply {
+    Result(Value),
+    Event(Value),
 }
 
 impl Connection {
     fn connect(ws_url: &str, timeout: Duration) -> CdpResult<Connection> {
+        let deadline = Instant::now() + timeout;
         let parsed = url_host_port(ws_url)
             .ok_or_else(|| CdpError::new(format!("Unexpected DevTools endpoint: {ws_url}")))?;
         let stream = connect_tcp(&parsed, timeout).map_err(|e| {
@@ -488,7 +534,10 @@ impl Connection {
         })?;
         // The handshake reads under a deadline too: a port that accepts and
         // never answers (not a DevTools server) fails instead of hanging.
-        let _ = stream.set_read_timeout(Some(timeout));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Err(CdpError::new("DevTools connection deadline exceeded")); }
+        let _ = stream.set_read_timeout(Some(remaining));
+        let _ = stream.set_write_timeout(Some(remaining));
         let _ = stream.set_nodelay(true);
         let request = ws_url
             .into_client_request()
@@ -503,8 +552,8 @@ impl Connection {
         Ok(Connection {
             ws,
             next_id: 0,
-            events: VecDeque::new(),
             auth: None,
+            deadline: None,
         })
     }
 
@@ -569,6 +618,11 @@ impl Connection {
 
     /// Write a command and return its id without waiting for the reply.
     fn post(&mut self, session_id: Option<&str>, method: &str, params: Value) -> CdpResult<u64> {
+        if let Some(deadline) = self.deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { return Err(CdpError::new("browser job deadline exceeded")); }
+            let _ = self.ws.get_ref().set_write_timeout(Some(remaining));
+        }
         self.next_id += 1;
         let id = self.next_id;
         let mut msg = Map::new();
@@ -585,26 +639,16 @@ impl Connection {
         Ok(id)
     }
 
-    /// Send a command and wait for its result. Events that arrive meanwhile
-    /// are queued. A `{ error }` reply becomes `Protocol error (method): message`
-    /// (puppeteer's wording).
-    fn send(
-        &mut self,
-        session_id: Option<&str>,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> CdpResult<Value> {
-        let id = self.post(session_id, method, params)?;
-        let deadline = Instant::now() + timeout;
+    /// Read until the reply to `id` or an event, whichever comes first.
+    /// Replies to other commands (fire-and-forget posts) are dropped. A
+    /// `{ error }` reply becomes `Protocol error (method): message`
+    /// (puppeteer's wording); `deadline` passing is the command's timeout.
+    fn next(&mut self, id: u64, method: &str, deadline: Instant) -> CdpResult<Reply> {
         loop {
-            let msg = match self.read_one(deadline)? {
-                Some(m) => m,
-                None => {
-                    return Err(CdpError::new(format!(
-                        "{method} timed out. Increase the 'protocolTimeout' setting in launch/connect calls for a higher timeout if needed."
-                    )));
-                }
+            let Some(msg) = self.read_one(deadline)? else {
+                return Err(CdpError::new(format!(
+                    "{method} timed out. Increase the 'protocolTimeout' setting in launch/connect calls for a higher timeout if needed."
+                )));
             };
             if msg.get("id").and_then(Value::as_u64) == Some(id) {
                 if let Some(err) = msg.get("error") {
@@ -616,17 +660,38 @@ impl Connection {
                     };
                     return Err(CdpError::new(format!("Protocol error ({method}): {full}")));
                 }
-                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                return Ok(Reply::Result(msg.get("result").cloned().unwrap_or(Value::Null)));
             }
             if msg.get("method").is_some() {
-                self.events.push_back(msg);
+                return Ok(Reply::Event(msg));
             }
-            // Replies to fire-and-forget posts are dropped.
+        }
+    }
+
+    /// Send a browser-level command and wait for its result. These run
+    /// outside any page (the target list, a new target, a page's close), so
+    /// an event that arrives meanwhile has no listener and is dropped. A
+    /// page's commands go through [`Page::send_with_timeout`], which handles
+    /// its events as they come.
+    fn send(
+        &mut self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> CdpResult<Value> {
+        let id = self.post(session_id, method, params)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Reply::Result(value) = self.next(id, method, deadline)? {
+                return Ok(value);
+            }
         }
     }
 
     /// Read one message, or `None` when `deadline` passes first.
     fn read_one(&mut self, deadline: Instant) -> CdpResult<Option<Value>> {
+        let deadline = self.deadline.map_or(deadline, |job| job.min(deadline));
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -670,10 +735,9 @@ impl Connection {
         }
     }
 
-    /// Pull queued events, then any events already readable without waiting.
+    /// Events already readable without waiting.
     fn take_events(&mut self) -> Vec<Value> {
-        let mut out: Vec<Value> = self.events.drain(..).collect();
-        // Non-blocking sweep of what's already on the wire.
+        let mut out = Vec::new();
         let deadline = Instant::now() + Duration::from_millis(1);
         while let Ok(Some(msg)) = self.read_one(deadline) {
             if msg.get("method").is_some() {
@@ -773,11 +837,42 @@ impl<'a> Page<'a> {
         self.send_with_timeout(method, params, PROTOCOL_TIMEOUT)
     }
 
+    /// Send a command on this page's session and wait for its result. An
+    /// event that arrives while the reply is pending is handled as it comes,
+    /// never queued: the page decides how many it sends (a console or
+    /// exception flood) and how long the command takes (a sweep of a tall
+    /// page, a busy main thread), so a queue held until the reply grew by
+    /// hundreds of MB a second on such a page (issue #1253).
     fn send_with_timeout(&mut self, method: &str, params: Value, timeout: Duration) -> CdpResult<Value> {
         let sid = self.session_id.clone();
-        let out = self.browser.conn.send(Some(&sid), method, params, timeout);
+        let id = self.browser.conn.post(Some(&sid), method, params)?;
+        let deadline = Instant::now() + timeout;
+        let out = loop {
+            match self.browser.conn.next(id, method, deadline) {
+                Ok(Reply::Result(value)) => break Ok(value),
+                Ok(Reply::Event(ev)) => {
+                    // A crashed renderer answers nothing more, so the call
+                    // fails now instead of waiting out the protocol timeout.
+                    let crashed = ev.get("method").and_then(Value::as_str) == Some("Inspector.targetCrashed")
+                        && ev.get("sessionId").and_then(Value::as_str) == Some(sid.as_str());
+                    self.on_event(&ev);
+                    if crashed {
+                        break Err(CdpError::new(format!("{method}: the page crashed (renderer process ended)")));
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
         self.pump_events();
         out
+    }
+
+    /// Capture-only animation timeline control and trusted input on a disposable page.
+    pub fn motion_command(&mut self, method: &str, params: Value) -> CdpResult<Value> {
+        match method {
+            "Animation.enable" | "Animation.disable" | "Animation.setPlaybackRate" | "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" => self.send(method, params),
+            _ => Err(CdpError::new("Unsupported motion protocol command")),
+        }
     }
 
     /// Start a fresh diagnostic journal before navigation. Cache, authentication,
@@ -944,7 +1039,8 @@ impl<'a> Page<'a> {
         }
     }
 
-    /// Drain queued CDP events into page state (frames, errors, auto-attach).
+    /// Sweep the CDP events already readable into page state (frames, errors,
+    /// auto-attach).
     fn pump_events(&mut self) {
         let events = self.browser.conn.take_events();
         for ev in events {
@@ -1056,7 +1152,7 @@ impl<'a> Page<'a> {
                         .get(session)
                         .map(|owner| *owner == self.session_id)
                         .unwrap_or(false);
-                if counts {
+                if counts && self.page_errors.len() < PAGE_ERROR_CAP {
                     if let Some(details) = params.get("exceptionDetails") {
                         // First line, trimmed, 160 characters, deduped. One
                         // throw that surfaces both synchronously and as an
@@ -1241,9 +1337,14 @@ impl<'a> Page<'a> {
 
     /// Explicit screenshot-environment preference; never injected as page CSS.
     pub fn set_reduced_motion(&mut self, reduce: bool) -> CdpResult<()> {
-        self.send("Emulation.setEmulatedMedia", json!({"features": [{
-            "name": "prefers-reduced-motion", "value": if reduce { "reduce" } else { "no-preference" }
-        }]}))?;
+        self.set_emulated_media(&[("prefers-reduced-motion", if reduce { "reduce" } else { "no-preference" })])
+    }
+
+    /// Emulate these media features (`(name, value)`). Each call replaces the
+    /// whole emulated set, so pass every feature the page needs in one call.
+    pub fn set_emulated_media(&mut self, features: &[(&str, &str)]) -> CdpResult<()> {
+        let features: Vec<Value> = features.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect();
+        self.send("Emulation.setEmulatedMedia", json!({ "features": features }))?;
         Ok(())
     }
 
@@ -1681,6 +1782,33 @@ impl<'a> Page<'a> {
         width: f64,
         height: f64,
     ) -> CdpResult<String> {
+        let beyond = !self.attached;
+        self.screenshot_clip_with(x, y, width, height, beyond)
+    }
+
+    /// [`Page::screenshot_clip`] for a clip inside the viewport, read off the
+    /// surface as it is. A beyond-viewport capture lays the page out again at
+    /// the clip's size, and that relayout skips a running view transition
+    /// (`document.activeViewTransition` ends while its animations are
+    /// paused), so a motion capture must never take one.
+    pub fn screenshot_clip_in_viewport(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> CdpResult<String> {
+        self.screenshot_clip_with(x, y, width, height, false)
+    }
+
+    fn screenshot_clip_with(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        beyond: bool,
+    ) -> CdpResult<String> {
         // Page.screenshot: roundRectangle(normalizeRectangle(clip)).
         let (x, width) = if width < 0.0 {
             (x + width, -width)
@@ -1704,7 +1832,7 @@ impl<'a> Page<'a> {
                 // A beyond-viewport capture lays the page out at the size of
                 // the clip for the shot, which an attached app's window would
                 // show: it reads what is on screen instead.
-                "captureBeyondViewport": !self.attached,
+                "captureBeyondViewport": beyond,
             }),
             timeout,
         )?;
@@ -1769,6 +1897,16 @@ impl<'a> Page<'a> {
             .to_string())
     }
 
+    /// The visible viewport as base64 WebP, encoded by Chromium.
+    pub fn screenshot_viewport_webp(&mut self, quality: u32) -> CdpResult<String> {
+        let res = self.send("Page.captureScreenshot", json!({
+            "format": "webp", "quality": quality.min(100),
+            "fromSurface": true, "captureBeyondViewport": false,
+        }))?;
+        res["data"].as_str().map(str::to_owned)
+            .ok_or_else(|| CdpError::new("viewport screenshot returned no WebP"))
+    }
+
     /// The visible viewport as base64 JPEG.
     pub fn screenshot_viewport_jpeg(&mut self, quality: u32) -> CdpResult<String> {
         let res = self.send(
@@ -1826,8 +1964,6 @@ impl<'a> Page<'a> {
                 Duration::from_secs(10),
             );
         }
-        // Detached sessions may keep queued events; drop anything stale.
-        self.browser.conn.events.clear();
         // Interception (origin-scoped auth) dies with the page; a shared
         // browser's next page must not inherit it.
         if self
@@ -2467,6 +2603,64 @@ mod tests {
         assert_eq!(lists.len(), 1);
         let features = lists[0].trim_start_matches("--disable-features=");
         assert!(features.split(',').any(|f| f == "DeviceBoundSessions"));
+    }
+
+    /// The installed browser for a page-level test, or `None` when there is
+    /// none (the test then passes without running).
+    fn test_browser() -> Option<Browser> {
+        let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        let exe = crate::discovery::find_browser(&env).ok()?;
+        Browser::launch(&exe, &[], false).ok()
+    }
+
+    /// A worker the page spawns while a command is in flight is held by
+    /// auto-attach until its attach event is answered. Handled as it arrives,
+    /// the worker runs and the command's promise settles; queued until the
+    /// reply, the two waited on each other for the protocol timeout.
+    #[test]
+    fn an_event_during_a_command_is_handled_before_the_reply() {
+        let Some(mut browser) = test_browser() else { return };
+        let mut page = browser.new_page().unwrap();
+        page.goto("about:blank", "load", Duration::from_secs(15)).unwrap();
+        let outcome = page
+            .evaluate_value(
+                r#"new Promise((resolve) => {
+  const worker = new Worker(URL.createObjectURL(new Blob(['postMessage(1)'], { type: 'text/javascript' })));
+  worker.onmessage = () => resolve('ran');
+  worker.onerror = (e) => resolve('error: ' + e.message);
+  setTimeout(() => resolve('held'), 5000);
+})"#,
+            )
+            .unwrap();
+        assert_eq!(outcome.as_str(), Some("ran"));
+        page.close();
+        browser.close();
+    }
+
+    /// A page that throws a new error every tick keeps its first
+    /// [`PAGE_ERROR_CAP`] and the scan keeps up with the rest.
+    #[test]
+    fn a_page_that_throws_without_end_keeps_its_first_errors() {
+        let Some(mut browser) = test_browser() else { return };
+        let mut page = browser.new_page().unwrap();
+        page.goto("about:blank", "load", Duration::from_secs(15)).unwrap();
+        page.evaluate_value(
+            r#"(() => {
+  let n = 0;
+  const tick = () => { for (let i = 0; i < 20; i++) Promise.reject(new Error('tick ' + (n++))); setTimeout(tick, 0); };
+  tick();
+  return true;
+})()"#,
+        )
+        .unwrap();
+        let started = Instant::now();
+        page.evaluate_value("new Promise((resolve) => setTimeout(() => resolve(true), 1000))").unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20), "the flood starved the command: {:?}", started.elapsed());
+        let errors = page.page_errors();
+        assert!(!errors.is_empty());
+        assert!(errors.len() <= PAGE_ERROR_CAP, "{} errors kept", errors.len());
+        page.close();
+        browser.close();
     }
 }
 

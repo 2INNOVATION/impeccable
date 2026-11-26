@@ -18,7 +18,7 @@ import { hooksJsonFor } from './hooks.js';
 // These files are single-sourced from skill/agents/ so a harness with no
 // subagent capability runs each role inline from the same specialized text.
 const DEGRADED_PREAMBLE = `<!-- Generated from skill/agents/ at build time. Do not edit; edit the agent definition. -->
-This harness has no subagent capability, so you are running this role inline. Step fully out of the work you just finished, adopt only this file's instructions for the pass, and disclose the substitution in one line when you report. Where the text below addresses a parent agent, you are both parties: produce the full output contract first, then act on it yourself.`;
+This harness has no subagent capability, so you are running this role inline. Step fully out of the work you just finished, adopt only this file's instructions for the pass, and disclose the substitution in one line of your closing message to the user, outside the output contract. Where the text below addresses a parent agent, you are both parties: produce the full output contract first, then act on it yourself.`;
 
 /**
  * Map from frontmatter field name to extraction spec.
@@ -123,13 +123,18 @@ function buildCodexAgent(agent, body) {
   return `${lines.join('\n')}\n`;
 }
 
-function buildClaudeAgent(agent, body) {
+// Leaving `tools` out grants every tool, MCP servers included; an allowlist
+// shuts MCP out (#1328). Only Claude Code documents a `disallowedTools`
+// denylist. Grok reads the same format but documents none, so there a role
+// inherits everything rather than trusting a key Grok may ignore.
+function buildClaudeAgent(agent, body, config = {}) {
   const frontmatter = {
     name: agent.claudeName || agent.name,
     description: agent.description,
   };
 
   if (agent.tools) frontmatter.tools = agent.tools;
+  if (agent.disallowedTools && config.provider === 'claude-code') frontmatter.disallowedTools = agent.disallowedTools;
   if (agent.model) frontmatter.model = agent.model;
   if (agent.effort) frontmatter.effort = agent.effort;
   if (agent.maxTurns) frontmatter.maxTurns = agent.maxTurns;
@@ -157,8 +162,8 @@ function buildCopilotAgent(agent, body) {
 // scope: `.cursor/agents/`; user scope: `~/.cursor/agents/`). Fields: name,
 // description (drives auto-delegation), model (`inherit` maps directly to our
 // value), readonly, is_background. `readonly` is derived from the agent's own
-// tool list: a role that declares tools but neither Write nor Edit is a
-// reader, and Cursor can enforce that. effort/max-turns are skipped: Cursor's
+// tool lists: a role that denies Write and Edit, or declares tools without
+// them, is a reader, and Cursor can enforce that. effort/max-turns are skipped: Cursor's
 // effort option requires an explicit model id, incompatible with `inherit`.
 function buildCursorAgent(agent, body) {
   const frontmatter = {
@@ -167,8 +172,11 @@ function buildCursorAgent(agent, body) {
     model: agent.model || 'inherit',
   };
 
-  const tools = String(agent.tools || '').split(',').map(t => t.trim()).filter(Boolean);
-  if (tools.length > 0 && !tools.includes('Write') && !tools.includes('Edit')) {
+  const list = (value) => String(value || '').split(',').map(t => t.trim()).filter(Boolean);
+  const tools = list(agent.tools);
+  const denied = list(agent.disallowedTools);
+  const deniesWrites = denied.includes('Write') && denied.includes('Edit');
+  if (deniesWrites || (tools.length > 0 && !tools.includes('Write') && !tools.includes('Edit'))) {
     frontmatter.readonly = true;
   }
   // The parent thread waits on each role's return; none of these run detached.
@@ -207,7 +215,7 @@ function buildAgentFile(config, agent, body) {
   if (config.agentFormat === 'claude-md') {
     return {
       filename: `${agent.claudeName || agent.name}.md`,
-      content: buildClaudeAgent(agent, body),
+      content: buildClaudeAgent(agent, body, config),
     };
   }
 
@@ -242,10 +250,12 @@ export function createTransformer(config) {
     frontmatterFields = [],
     bodyTransform,
     placeholderProvider,
+    descriptionKey,
     providerTags = [provider],
     writeOpenAIMetadata = false,
     includeVersion = true,
     versionInMetadata = false,
+    skillsDirName = 'skills',
   } = config;
   const placeholderKey = placeholderProvider || provider;
 
@@ -256,7 +266,7 @@ export function createTransformer(config) {
   return function transform(skills, distDir, options = {}) {
     const { skillsVersion = '' } = options;
     const providerDir = path.join(distDir, provider);
-    const skillsDir = path.join(providerDir, `${configDir}/skills`);
+    const skillsDir = path.join(providerDir, `${configDir}/${skillsDirName}`);
 
     cleanDir(providerDir);
     ensureDir(skillsDir);
@@ -277,7 +287,7 @@ export function createTransformer(config) {
       // Build frontmatter
       const frontmatterObj = {
         name: skillName,
-        description: skill.description,
+        description: (descriptionKey && skill[descriptionKey]) || skill.description,
       };
       if (skillsVersion && includeVersion && !versionInMetadata) {
         frontmatterObj.version = skillsVersion;
@@ -322,7 +332,7 @@ export function createTransformer(config) {
       skillBody = stripRuleMarkers(skillBody);
 
       // Replace {{scripts_path}} with provider-aware path to skill's scripts directory
-      const scriptsPath = `${configDir}/skills/${skillName}/scripts`;
+      const scriptsPath = `${configDir}/${skillsDirName}/${skillName}/scripts`;
       skillBody = skillBody.replace(/\{\{scripts_path\}\}/g, scriptsPath);
       if (bodyTransform) skillBody = bodyTransform(skillBody, skill);
 
@@ -423,7 +433,7 @@ export function createTransformer(config) {
     if (config.agentFormat) {
       const agentsDir = path.join(providerDir, `${configDir}/agents`);
       for (const skill of skills) {
-        const scriptsPath = `${configDir}/skills/${skill.name}/scripts`;
+        const scriptsPath = `${configDir}/${skillsDirName}/${skill.name}/scripts`;
         for (const agent of skill.agents || []) {
           // Agents can declare `providers: <list>` to limit which harnesses
           // they emit to. Default (no field) ships everywhere with agentFormat.
@@ -446,7 +456,7 @@ export function createTransformer(config) {
       const manifest = hooksJsonFor(config.emitHooks, { configDir });
       if (manifest) {
         const hooksRel = config.hooksManifestRel || path.join('hooks', 'hooks.json');
-        writeFile(path.join(providerDir, configDir, hooksRel), JSON.stringify(manifest, null, 2) + '\n');
+        writeFile(path.join(providerDir, config.hooksManifestDir || configDir, hooksRel), JSON.stringify(manifest, null, 2) + '\n');
         hooksEmitted = true;
       }
     }
