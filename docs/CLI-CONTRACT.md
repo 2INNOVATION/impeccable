@@ -1025,9 +1025,9 @@ Tier 2 (`staleness-deep.mjs`, doctor only):
 
 #### `critique-storage.mjs` -> `impeccable critique-storage`
 
-- **Invoked from**: `reference/critique.md`: `slug "<resolved-path-or-url>"` (non-zero -> skip persistence), `IMPECCABLE_CRITIQUE_META='{...}' node ... write "<resolved target>" <body-file>`, `trend "<resolved target>" 5`; `reference/polish.md`: `latest "<resolved target>"` (exit 2 = none). Imported by `context-signals.mjs`.
+- **Invoked from**: `reference/critique.md`: `slug "<resolved-path-or-url>"` (non-zero -> skip persistence), `write "<resolved target>" <body-file> --meta <meta-file>`, `trend "<resolved target>" 5`; `reference/polish.md`: `latest "<resolved target>"` (exit 2 = none). Imported by `context-signals.mjs`.
 - **CLI args**: `slug <target>`; `write <slug-or-target> <body-file>`; `latest <slug-or-target>`; `trend <slug-or-target> [limit=5]`. `coerceSlug`: value matching `/^[a-z0-9-]+$/` used as-is, else `slugFromTarget(value)` relative to the storage projectRoot (below), so a path target gets the same slug from any cwd.
-- **Env vars**: `IMPECCABLE_CRITIQUE_META` (JSON object for frontmatter on `write`; parse failure ignored).
+- **Metadata** (#1715): `write ... --meta <file>` reads the frontmatter JSON object from a small regular file, so page text never sits inside a shell command. Without `--meta`, `IMPECCABLE_REPORT_META` then `IMPECCABLE_CRITIQUE_META` still work, for older skill copies. A parse failure is ignored, and an unreadable `--meta` file exits 1. A `url` keeps its origin and path only: the query and fragment, which can carry a token, are dropped before the report is stored, synced or opened for screenshots.
 - **Storage**: dir `getCritiqueDir(cwd)` = `<projectRoot>/.impeccable/critique/`, where projectRoot is the one `context --target <target>` resolves for the verb's target argument (cwd's root for a URL or a bare slug). Filename `<stamp>__<slug>.md`, stamp = ISO UTC with `:` and `.` -> `-` and the `-mmmZ` fraction removed: `2026-05-12T18-30-00Z`. File content: `---\n<key>: <value>\n...---\n<body.trim()>\n`, keys = `{...meta, timestamp, slug}` (meta first, then computed override); null/undefined skipped; string values containing `:` or `#` are JSON-quoted. Snapshot filename regex `/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z__.+\.md$/`; sorted lexicographically (= chronologically). Frontmatter read: `"..."` values JSON-parsed, `/^-?\d+$/` -> Number, else string.
 - **Outputs**: `slug`: slug + `\n` exit 0, or stderr `no stable slug for input\n` exit 1. `write`: missing args -> stderr `usage: write <slug-or-target> <body-file>\n` exit 1; else absolute path written + `\n`. `latest`: none -> exit 2 (no output); else prints file body verbatim. For explicit path/URL targets, `latest`, `trend`, and `close` probe both the current hashed long slug and the previous suffix-only long slug, but accept a legacy snapshot only when its recorded target identity matches. Identity-less pre-upgrade snapshots remain available by passing their exact legacy slug, which avoids guessing a path/URL owner for a collision-prone key. `trend`: `JSON.stringify(rows, null, 2)` + `\n`, rows = frontmatter objects of the last N matching files oldest->newest (`[]` if none). Unknown -> stderr `usage: critique-storage.mjs <slug|write|latest|trend> [args]\n` exit 1.
 - **Gotchas**: `latest`/`trend` match by suffix `__<slug>.md`; `readLatestSnapshotAcrossTargets` uses suffix `.md`. Main-module guard compares realpaths so symlinked invocation works.
@@ -2976,6 +2976,19 @@ The v1 body contains only `version`, `scanId`, `repoKey`, `scannedAt`,
 `productType` and `items`, plus an optional `label`: the repo's name by design
 health's label recipe, sent only when the remote supplies a usable one. Scan
 identity, time, repo key and label match design health.
+
+**A repository that gains an origin (REN-2047).** A repository with no
+`origin` is keyed by SHA-256 of a random id saved under
+`$IMPECCABLE_HOME/health/repos/<sha256 of its canonical top>`; with one, by its
+normalized remote. When the remote resolves and that saved id is still there,
+every upload that carries `repoKey` (the design health scan, foundations,
+DESIGN.md, critiques and prototypes) also sends optional `was`: the 64-hex
+lowercase key the saved id gave it, so the service can move the person's own
+stream to the new key. A pushed repository only reads the saved id, never
+creates one. The first upload carrying `was` that gets a 2xx removes the saved
+id, whether the service moved the stream or left it, so later uploads send no
+`was`. A failed upload keeps it for the next one.
+
 `productType` is `null`: the detector does not classify products. `items` maps
 only these 18 ids, the ones the service accepts, to `checked` or `failing`
 (`covered` is never sent yet); an item without evidence either way is left out.
@@ -3216,7 +3229,7 @@ If the bounded lock wait expires, the existing setting-save error uses the
 cause `another impeccable command is using it; try again`.
 
 `POST /cli/v1/design` sends only `{version:1, uploadId, repoKey, changedAt,
-text, sidecar, label?}`. Repo keying matches design health. Optional `label`
+text, sidecar, label?, was?}`. Repo keying (and `was`) matches design health. Optional `label`
 uses the same repo-name recipe as design health, derived from the normalized
 origin remote, with no folder-name fallback. It is omitted when unavailable;
 backslashes are refused. `changedAt` is the observation time, so a previously
