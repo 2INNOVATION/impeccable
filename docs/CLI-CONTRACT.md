@@ -1488,13 +1488,13 @@ A Stop event names no file, so the walk up from the session cwd cannot see a pro
 - **Session-only scope and per-session state (REN-2921)**: Stop scans only files THIS session edited (never filesystem-discovered files from other sessions or shell writes, and never co-scanned companion stylesheets this session did not edit). Per-session state under `~/.impeccable/hook-sessions/<sha256(session id)>/` stores per-root edited files and reported `(file, rule, snippet)` finding hashes (`<sha256("root-state:" + root)>`, locked per root and cleared by `hooks reset`) plus shared once-per-session notice flags (`<sha256("session-flags")>`: `designNoteShown`, `footerShown`, atomically claimed under lock so parallel edits never repeat them) outside the shared project cache so concurrent sessions in a shared checkout cannot evict them. Only findings actually rendered after `maxFindings`/`maxChars` caps are recorded; each finding `(file, rule, snippet)`, the stale-sidecar notice, and the full triage footer are emitted at most once per session, and repeat edits of already-reported files stay silent (`skipped: "already-reported"`). Design-system rules skip non-UI files (tests, scripts, fixtures, native packages, non-UI packages, and plain `.ts`/`.js` files with no rendered markup or CSS-in-JS).
 - **Stop**: lists the session's dir (same safety checks; a missing or unsafe index means no recorded roots) and keeps a record only when its content is the absolute path of an existing directory whose SHA-256 is the record's name, at most 16 roots. These roots follow the walk-up root in the scan list. Each root keeps its own dedupe, so a second Stop with nothing new is silent per root. Files scanned across all roots share the 20-file cap. When findings come from one root, the output is exactly the single-root output. When they come from several, they render as one grouped list, root by root, with paths relative to the session cwd (so each path names its project); the first root with findings leads, and its config sets `maxFindings` and `maxChars` for the whole list, its cache supplies the footer mode and the design-system note, and every root that showed findings records the footer. The audit `cwd` is the first scanned root, and `roots` counts the scanned roots when there are more than one.
 
-#### Stop finding attribution (#522, REN-2921)
+#### Per-edit and Stop finding attribution (#522, REN-2921, REN-3039)
 
-The Rust Stop pass scans only files this session edited, suppressing confirmed pre-existing findings from the verified first-edit baseline (`stopBaseline`). `[attribution unknown]` labels and banners are omitted. Explicit `detect` scans are unchanged.
+Both PostToolUse and Stop report only findings this edit/session introduced (plus newly-triggered whole-file findings), suppressing confirmed pre-existing debt from the verified session baseline (`stopBaseline`) and printing nothing on a clean edit (no "No deterministic design-quality issues found" acknowledgement). `[attribution unknown]` labels and banners are omitted. Explicit `detect` scans are unchanged.
 
-A baseline requires the first observed edit of that file in a named Claude session to carry a complete `Edit`/`Write` result (`tool_response.originalFile`, `filePath`, and the replacement/content fields). Replaying that result must exactly match the current file. `Write` with `type: "create"` and a null original is an empty baseline; a null original on an update leaves no baseline. No Git/HEAD comparison is used, so existing uncommitted work is part of the baseline. Missing, ambiguous, oversized, mismatched, or user-modified results leave no baseline; a later edit cannot establish a missing initial baseline.
+A baseline requires the first observed primary edit of a file in a named session to carry a verified pre-image: Claude Code `Edit`/`Write`/`MultiEdit` `tool_response.originalFile` (matching the post-edit file on disk), a uniquely reverse-applied `apply_patch` hunk (or `*** Add File:`), or a unique `tool_input` single replacement (`old_string`/`new_string`, `old_str`/`new_str`, `TargetContent`/`ReplacementContent`). `Write` with `type: "create"` and a null original (or `*** Add File:`) establishes an empty baseline; a null original on an update leaves no baseline. No Git/HEAD comparison is used, so existing uncommitted work is part of the baseline. Missing, ambiguous, oversized, mismatched, or user-modified results leave no baseline and fail open; a later edit cannot establish a missing initial baseline. When a verified edit modifies an existing TSX/JSX/component file, already-imported and co-located stylesheets that were not newly added by the edit are not co-scanned for pre-existing debt.
 
-The baseline compares text-detector findings, independent of line numbers, with multiplicity preserved. It stores only hashed finding identities and counts under the existing session cache's `stopBaseline` field, versioned by schema and engine. A finding observed to disappear loses its exemption. Capture is capped at 512 KiB per file and 256 findings. Stop audit output records `preExistingFindings` (suppressed) and `newFindings` before once-per-session deduplication. No permanent ignores or new hook permissions are created.
+The baseline covers both text-detector and static HTML findings (`detect_html_source`), independent of line numbers, with multiplicity preserved (and `(and N more)` grouped counts weighted by `1 + N`; static-HTML whole-page `design-system-*` keys ignore sampled element text). When changed line ranges are known, findings on untouched lines consume pre-existing counts first so a newly added duplicate on an edited line survives. When the post-edit scan is clean or the pre-image is empty, an empty baseline is recorded without scanning the pre-image. It stores only hashed finding identities and counts under the session cache's `stopBaseline` field, versioned by schema and engine. A finding observed to disappear loses its exemption. Capture is capped at 512 KiB per file and 256 findings. Stop audit output records `preExistingFindings` (suppressed) and `newFindings` before once-per-session deduplication. No permanent ignores or new hook permissions are created.
 
 #### `hook-before-edit.mjs` -> `impeccable hook-before-edit` (Cursor preToolUse write gate, retired)
 
@@ -3191,8 +3191,8 @@ lines `login` ends with. Free gets no Loop offer.
 
 Every invitation to sign in asks `sign_in_offered` first: install's offer and
 its hint, the once-a-day `Keep this critique's history` line, `loop connect`'s
-`Sign in:` lines (and their `signIn` JSON), and `context`'s `ACCOUNT:` line,
-which is printed only while sign-in is offered. It reads the boolean
+`Sign in:` lines (and their `signIn` JSON), and `context`'s `PLAN:` line
+(below), which is printed only while sign-in is offered. It reads the boolean
 `impeccable_sign_in_offered` from the account service's
 `/.well-known/oauth-authorization-server` (the document `scopes_supported` comes
 from); the service sets it once sign-in is open. A missing field, another
@@ -3209,6 +3209,38 @@ read, so sign-in is not offered. A signed-in machine still reads it.
 `IMPECCABLE_NO_SIGN_IN_OFFER=1` and the build constant `NEVER_OFFER_SIGN_IN`
 only ever close it, without a network read. `login` and `whoami` themselves
 always work.
+
+## `context` names a paid plan (REN-3035)
+
+`context` prints one part, `PLAN: pro` or `PLAN: team`, after its directives and
+before `YOUR_TASTE` and the documents, when all of these hold, read from files
+alone: the kept plan names Pro or Team and has not lapsed, the stored state says
+signed in (a Keychain sign-in in a source build reads as signed out), and sign-in
+is offered (the kept answer above; it is asked last, so a boot with no paid plan
+on file never starts `sign-in-offer-refresh`). Free, signed out, sign-in closed,
+or a missing, lapsed or unreadable copy prints no line at all. The line names no
+price and nothing to buy. Skill text about a paid feature keys on it.
+
+It is a hint for skill text only: nothing paid unlocks from it, and the service
+decides every Pro call.
+
+The kept plan is `<account dir>/plan`, one line `<free|pro|team> <unix seconds
+it lapses>`, mode 0600, replaced atomically. It holds no token, account id or
+email. Every successful `/cli/v1/entitlement` read writes it (`login`, `whoami`,
+`plan-refresh`), for a day, only while the sign-in the answer was about is still
+the current one: without `pro: true` the word is `free`, whatever plan is named;
+with it, a `team` or `enterprise` plan reads as `team` and anything else as
+`pro`. So a downgrade overwrites it on the next read. Sign-out, a sign-in the service ended, and a new sign-in
+remove it.
+
+`context` never waits on the network for it. When the stored state says signed
+in and the copy is missing or lapsed, the router starts the hidden
+`plan-refresh` detached (not under `CI`), once a minute at most across boots
+(`plan.started-<minute>` is the claim, as for the sign-in offer): one entitlement
+read with the stored sign-in, never prompting for the Keychain, silent, exit 0,
+or 1 when the read fails. A failed read writes `free` for an hour while that
+sign-in is still current, so an offline machine starts no read on every boot.
+That boot prints no line; the next one after a successful read does.
 
 ## `login` when already signed in
 
