@@ -96,6 +96,36 @@ Developer Tools
 English
 ```
 
+## Test instructions tab
+
+Fill in the password from the one-time output of the reviewer password script when you paste; it is never written
+here or anywhere else. Sign-in for reviewers is
+switched on for 14 days at most and every sign-in alerts us.
+
+### Test instructions
+
+```text
+Most of Impeccable needs no account. To try it, open any website, click the Impeccable icon to open the side panel, and pick a check: Slop check, Focus check, Align check or Heat map. Each one runs in your browser and marks what it finds on the page.
+
+Journeys and Live need Impeccable Pro. We made a reviewer account so you don't need a GitHub or Google account:
+1. Right-click the Impeccable icon and choose Options.
+2. Click "Chrome Web Store reviewer? Sign in here".
+3. In the window that opens, sign in with username reviewer and password: <PASSWORD>
+4. Open https://impeccable.style/lumina, our example page, then open the side panel.
+5. Pick a persona, type a task such as "Find the pricing and start a trial", and press Start. Approve the plan. A label and a Stop button appear on the page while the persona works in that tab, and the side panel shows each step.
+
+Live needs the Impeccable Loop app on your computer, so it can't be tried in a review copy.
+```
+
+### What's free and what needs Pro
+
+For the description and any reviewer question:
+
+```text
+Free, no account: Slop check, Focus check, Align check and Heat map, on any page, run in your browser.
+Impeccable Pro: journeys (a persona tries a task on your site in one tab, with Stop), your own coding agent using sites you allow in this browser, and Live (redesigns of a part of your own app, with the Impeccable Loop app).
+```
+
 ## Privacy tab
 
 ### Single purpose (349 of 1,000)
@@ -276,3 +306,71 @@ https://impeccable.style/privacy
 ```
 
 The page must cover this version before it is submitted.
+
+## The walks-held build (`dist/extension-no-walks.zip`)
+
+The fallback submission, if journeys aren't cleared for the store in time: the same checks and sign-in, with Live,
+but no journeys and no agent in this browser. Its manifest has no `debugger`, `tabGroups`, `downloads`,
+`declarativeNetRequestWithHostAccess`, `alarms` or `notifications`, and the dashboard refuses a reason for a
+permission the package doesn't ask for. Paste the blocks above, with these changes.
+
+### Description
+
+Leave out THIS UPDATE ASKS FOR NEW PERMISSIONS and JOURNEYS, WITH IMPECCABLE PRO. Use these in place of ALSO WITH PRO
+and WHAT LEAVES YOUR BROWSER:
+
+```text
+WITH IMPECCABLE PRO
+Live tries new designs for a part you pick in an app running on your own computer. It needs the Impeccable Loop app. Once you're signed in, the design checks are under Scan.
+
+WHAT LEAVES YOUR BROWSER
+The checks run in your browser. They don't send us the page, pictures of it or what they find. Until you sign in, the extension only asks our server if sign-in is open. In Live, signed in with Pro, it sends our server the HTML and CSS of the part you pick, its page address and what you ask for.
+```
+
+### Single purpose
+
+```text
+Impeccable helps people who build websites find and fix design problems on the pages they open in Chrome. The checks find problems in how a page looks, and Live tries a fix on the person's own app.
+```
+
+### Permission reasons
+
+Paste activeTab, storage, webNavigation, offscreen, identity and the host permission as above. Leave out debugger,
+tabGroups, downloads, alarms, notifications and declarativeNetRequestWithHostAccess. Use these for the rest:
+
+#### scripting
+
+```text
+Adds the extension's own packaged scripts to the page the person is checking, to read its layout and styles and to draw the results on it. In Live, it adds the tools for picking and previewing a part of the person's own local app.
+```
+
+#### tabs
+
+```text
+Reads the address of the tab in front, to know which page a check's results belong to and whether the page can be checked, and so Live knows the page it's on.
+```
+
+#### sidePanel
+
+```text
+The side panel is the extension's main screen. It opens when the person clicks the icon and holds the checks and sign-in.
+```
+
+#### nativeMessaging
+
+```text
+Talks to the Impeccable Loop app on the person's own computer, and nothing else, so Live can work on the person's own local app. Only while they are signed in with Impeccable Pro.
+```
+
+### Remote code
+
+Yes, for Live alone:
+
+```text
+All of the extension's own code and its WebAssembly are in the package. Nothing from the network runs in the extension's own pages or worker. Live, part of Impeccable Pro, uses code from our server: new HTML and CSS for the part of the page the person picked. The extension removes scripts and new files to load and turns links off, then shows it as a preview on the person's own local app. The designs are made on request, so they can't be in the package.
+```
+
+### Data usage
+
+As above, but Web history and Website content cover only Live's page address and the HTML and CSS of the part
+picked, and there are no journey screenshots, video or page text.

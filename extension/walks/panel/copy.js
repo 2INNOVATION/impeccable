@@ -31,7 +31,9 @@ export const COPY = {
     allowNote: (host) => `${host} joins the sites your agent may always use. Remove it in Options.`,
     later: 'Not now',
   },
-  signedOut: { line: 'You’re signed out.', pro: 'Sign in with Pro', lead: 'With Impeccable Pro,', more: 'your agent works in this browser, Live redesigns what you point at, personas try your app, and all of it learns your taste.', failed: 'Sign-in didn’t finish. Try again.', copy: 'This copy of Impeccable can’t sign in. Install Impeccable from the Chrome Web Store.', signingIn: 'Finish in the window Chrome opened.' },
+  /** A copy loaded from the app's download, which Chrome doesn't update: a newer one is out. */
+  update: { line: 'A newer Impeccable is out.', get: 'Get it' },
+  signedOut: { line: 'You’re signed out.', pro: 'Sign in with Pro', lead: 'With Impeccable Pro,', more: 'your agent works in this browser, Live redesigns what you point at, personas try your app, and all of it learns your taste.', moreLive: 'Live redesigns what you point at, and it learns your taste.', failed: 'Sign-in didn’t finish. Try again.', copy: 'This copy of Impeccable can’t sign in. Install Impeccable from the Chrome Web Store.', signingIn: 'Finish in the window Chrome opened.' },
   /** The signed-out home (locked 4 December 2026, build/extension-captures/uiux/COPY-DECISION.md) and its tools' screens. */
   out: {
     headline: 'Before you ship',
@@ -415,6 +417,7 @@ export const COPY = {
     through: (name) => `${name || 'Your persona'} got through.`,
     friction: (name) => `${name || 'Your persona'} got through, with friction.`,
     partway: (name) => `${name || 'Your persona'} got partway.`,
+    outOfTime: (name) => `${name || 'Your persona'} ran out of time.`,
     stopped: (name) => `You stopped ${name || 'the journey'}.`,
     failed: 'The journey ended.',
     found: (name, n) => `${name || 'Your persona'} found ${issues(n)}`,

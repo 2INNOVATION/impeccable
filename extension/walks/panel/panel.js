@@ -281,7 +281,7 @@ function accountMenu() {
       signedIn && account.email ? el('p', { class: 'acct-who' }, el('small', { text: COPY.account.signedIn }), el('b', { 'data-email': true, text: account.email }),
         account.planLine ? el('small', { class: 'acct-plan', text: account.planLine }) : null) : null,
       onSlop() ? prefs : null,
-      signedIn && screen() !== 'personas' ? button('your-personas', COPY.yours.title, 'sec full', openYours) : null,
+      signedIn && BUILD.walks && screen() !== 'personas' ? button('your-personas', COPY.yours.title, 'sec full', openYours) : null,
       // The sites the person's own agent may always use, kept in Options: signed in with Pro, in a build that carries the agent.
       signedIn && account.pro === true && BUILD.agent ? button('agent-sites', COPY.account.sites, 'sec full', () => { void Promise.resolve(chrome.runtime.openOptionsPage?.()).catch(() => undefined); closeMenu(); }) : null,
       button('help', COPY.account.help, 'sec full', () => { void chrome.tabs.create({ url: helpUrl(), active: true }).catch(() => undefined); closeMenu(); }),
@@ -345,11 +345,22 @@ function leaveLens() {
   if (heat) leaveHeat();
   pre.lens = 'check';
 }
+/** A copy Chrome won't update (loaded from the app's download): one quiet line when a newer one is out, opening the link it was drawn with. */
+function updateLine() {
+  const link = account?.update?.link;
+  drawnUpdate = link ?? null;
+  return link ? el('p', { class: 'line task', 'data-update': '' }, `${COPY.update.line} `,
+    el('a', { href: link, onclick: (event) => { event.preventDefault(); void chrome.tabs.create({ url: link, active: true }).catch(() => undefined); } }, COPY.update.get)) : null;
+}
+
 function scan() {
   const back = () => { leaveLens(); pre.screen = pre.back ?? 'home'; render(); };
   const lens = pre.lens ?? 'check';
   return [
-    top(hereUrl, { back, none: null }),
+    // The walks-held store build has Scan as its home: nowhere to go back to, and the cog in its place.
+    BUILD.walks ? top(hereUrl, { back, none: null }) : scanTop(),
+    // Home there too, so the newer version's line is said here (Greptile on #1966).
+    BUILD.walks ? null : updateLine(),
     el('div', { class: 'seg lens', role: 'group', 'aria-label': COPY.top.scan }, LENSES.map((to) => el('button', {
       type: 'button', 'data-act': `lens-${to}`, 'aria-pressed': lens === to ? 'true' : 'false',
       onclick: () => { if (lens === to) return; leaveLens(); pre.lens = to; render(); if (to === 'alignment') void checkAlign(); if (to === 'views') void drawViews(); },
@@ -1497,6 +1508,8 @@ function home() {
       cast()),
     el('div', { class: 'box' },
       pre.note ? el('p', { class: 'err', role: 'alert', text: pre.note }) : null,
+      // A copy Chrome won't update (loaded from the app's download): one quiet line when a newer one is out.
+      updateLine(),
       // Screen on the left and Sees on the right, as tabs on the box's top edge.
       el('div', { class: 'tabs' }, widths(), sights()),
       el('div', { class: 'field' }, box,
@@ -1848,11 +1861,11 @@ function mood(state) {
   return ending === 'through' ? 'delighted' : ending ? 'confused' : 'neutral';
 }
 
-/** A finished walk's outcome, as the web names it: through, friction or partway; null with no verdict. */
+/** A finished walk's outcome, as the web names it: through, friction or partway (out of time, where its time limit ended it); null with no verdict. */
 function verdict() {
   const finished = view.outcome?.finished;
   if (typeof finished !== 'boolean') return null;
-  return !finished ? 'partway' : view.outcome.issues.length ? 'friction' : 'through';
+  return !finished ? (view.outcome.outOfTime ? 'outOfTime' : 'partway') : view.outcome.issues.length ? 'friction' : 'through';
 }
 
 function end() {
@@ -2114,11 +2127,16 @@ function signedOut() {
   journeys.insertAdjacentHTML?.('beforeend', PICTURES.journeys);
   journeys.append(el('span', { class: 'out-cta' }, mark('mark'), el('span', { text: COPY.signedOut.pro }), pre.signingIn ? dots() : el('span', { class: 'out-ar', text: '→' })));
   // The cursor tags fit their names once the tile is in the panel and its font is in.
-  queueMicrotask(() => document.fonts?.ready.then(() => sizeTags(journeys)));
-  playJourneys(() => app.querySelector('.t-journeys'));
+  if (BUILD.walks) {
+    queueMicrotask(() => document.fonts?.ready.then(() => sizeTags(journeys)));
+    playJourneys(() => app.querySelector('.t-journeys'));
+  }
+  // The walks-held store build has no journeys: Pro is Live alone, said under the tools with its own button.
+  const pro = BUILD.walks ? null : el('button', { class: 'pro', type: 'button', 'data-act': 'sign-in', disabled: pre.signingIn, onclick: () => { void signIn(pro); } }, mark('mark'), el('span', { text: COPY.signedOut.pro }), pre.signingIn ? dots() : el('span', { class: 'arrow', text: '→' }));
   return [scanTop(), el('h1', { class: 'hd out-hd', text: COPY.out.headline }),
     group(COPY.out.look), el('div', { class: 'out-look' }, tile('slop', 'wide'), tile('focus', 'half'), tile('align', 'half')),
-    group(COPY.out.feel), el('div', { class: 'out-feel' }, tile('heat', 'tall'), journeys),
+    group(COPY.out.feel), el('div', { class: `out-feel${BUILD.walks ? '' : ' solo'}` }, tile('heat', 'tall'), BUILD.walks ? journeys : null),
+    pro ? el('div', { class: 'foot pro-foot' }, el('p', { class: 'pro-line' }, el('b', { text: COPY.signedOut.lead }), el('span', { text: ` ${COPY.signedOut.moreLive}` })), pro) : null,
     signInFailed && !pre.signingIn ? el('p', { class: 'err out-line', role: 'alert', text: signInWhy === 'copy' ? COPY.signedOut.copy : COPY.signedOut.failed }) : null,
     pre.signingIn ? el('p', { class: 'task out-line', role: 'status', text: COPY.signedOut.signingIn }) : null];
 }
@@ -2283,6 +2301,8 @@ function screen() {
   if (account.signedIn !== true) return 'signed-out';
   if (account.pro === false) return 'not-pro';
   if (pre.connected) return 'connected';
+  // A build without walks: Scan is home, and Live works on the person's own pages (shared/build.js `walks`).
+  if (!BUILD.walks) return 'scan';
   return pre.screen;
 }
 
@@ -2385,6 +2405,8 @@ function take(answer) {
 }
 
 /** `taken`: whether to take this answer; every answer, but for Get Pro's rechecks. */
+/** The newer version's link the home last drew (null for none): a line held back while the person typed is drawn later. */
+let drawnUpdate = null;
 async function knowAccount(taken = () => true) {
   const answer = await chrome.runtime.sendMessage({ account: 'status' }).catch(() => null);
   if (!taken(answer)) return;
@@ -2393,8 +2415,12 @@ async function knowAccount(taken = () => true) {
   const before = screen();
   take(answer);
   if (account?.signedIn === true && account.pro !== false && (!was || pre.personas === null)) void loadPersonas();
-  // Drawn again only when the screen changes: a redraw would take the task box from under the person's typing.
-  if (screen() !== before) render();
+  // Drawn again only when the screen changes, or a newer version's line comes or goes while nobody is typing (Greptile on
+  // #1961): a redraw would take the task box, or Make a persona's description, from under the person's typing.
+  // Against the line as last drawn, not the answer before: one held back while the person typed is drawn on the next
+  // answer that comes while they don't (Greptile on #1961).
+  const typing = ['TEXTAREA', 'INPUT'].includes(document.activeElement?.tagName);
+  if (screen() !== before || (!typing && (screen() === 'home' || (screen() === 'scan' && !BUILD.walks)) && (account?.update?.link ?? null) !== drawnUpdate)) render();
 }
 
 /** The walk's results page, as the worker kept it: only on the walk's own server (handoff.js `resultLink`). */
@@ -2416,7 +2442,7 @@ async function start() {
     if (PRE[stub]?.levels) { voice = { stop() { voice = null; pre.levels = null; render(); }, drop() {}, retype() {} }; voiceAt = PRE[stub].screen ?? 'home'; }
     view = STUBS[stub] ?? STUBS.idle;
     Object.assign(pre, { history: HISTORY }, PRE[stub] ?? PRE.home);
-    account = { signedIn: stub !== 'signed-out' && stub !== 'signing-in', pro: stub !== 'not-pro', email: 'dana@example.com' };
+    account = { signedIn: stub !== 'signed-out' && stub !== 'signing-in', pro: stub !== 'not-pro', email: 'dana@example.com', ...(stub === 'home-update' ? { update: { version: '1.5.0.2', link: 'https://impeccable.reviews/app/-/settings/plan' } } : {}) };
     if (pre.personas?.length) choose(pre.pick);
     walker = picked();
     walkUrl = 'https://impeccable.reviews/app/tidy/outings/o-7f3a';

@@ -184,6 +184,8 @@ b { font-weight: 500; }
 .mid .face { margin-bottom: 12px; }
 .act { font-size: 17px; font-weight: 500; line-height: 1.35; color: var(--ink); }
 .task { display: block; font-size: 13px; line-height: 1.5; color: var(--muted); text-wrap: balance; }
+/* A link inside a quiet line (the update line): the line's own colour, underlined, a touch heavier. */
+.task a { color: var(--ink, currentColor); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
 .mid .task, .end .task { max-width: 30ch; }
 .plan-head { flex: none; display: flex; align-items: center; gap: 14px; margin-top: 24px; }
 .plan-head .face { box-shadow: 0 0 0 3px var(--paper-raised), 0 0 0 5px var(--gold); }
@@ -199,6 +201,8 @@ b { font-weight: 500; }
 .walk-head { flex: none; display: flex; flex-direction: column; align-items: center; gap: 16px; margin-top: 24px; text-align: center; }
 .walk-head .hd { font-size: 2.25rem; }
 .ask, .held { flex: none; display: flex; flex-direction: column; gap: 12px; margin-top: 20px; padding: 14px; border-radius: 12px; background: var(--gold-wash); border: 1px solid var(--gold-rich); }
+/* No word alone on a status's last line (the detector's straggler, measured at 390). */
+.ask p, .held p { text-wrap: pretty; }
 /* A secondary button on the yellow card is a shade of that yellow: two hues of near-equal lightness blend (the decider's
    taste, 18 Nov), so the card's grey would read as part of it. */
 .ask .btn-sec, .held .btn-sec { background: var(--gold-pale); color: var(--on-gold); }
@@ -214,11 +218,11 @@ b { font-weight: 500; }
 .sofar li.now::before { opacity: 1; }
 .sofar li:first-child { border-top-color: transparent; }
 /* The step's number: one fixed column, right-aligned, figures all one width (1 to 99 line up on their last digit). */
-.sofar .n { width: 2ch; flex: none; text-align: right; font-family: var(--mono); font-size: 11px; font-variant-numeric: tabular-nums; color: var(--mute-deep); }
+.sofar .n { width: 2ch; flex: none; text-align: right; font-family: var(--mono); font-size: 11px; font-variant-numeric: tabular-nums; color: var(--faint); }
 .sofar .t { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .sofar li.now { padding-top: 12px; padding-bottom: 12px; color: var(--ink); font-size: 15px; }
 .sofar li.now + li { border-top-color: transparent; }
-.sofar li.now .n { color: var(--gold-deep); }
+.sofar li.now .n { color: oklch(47% .085 78); }
 .sofar li.now q { font-size: 13px; color: var(--muted); }
 .screen-walking > .task { margin-top: 24px; text-align: center; }
 .bar { position: sticky; bottom: 0; flex: none; height: 44px; margin-top: 16px; display: flex; border-radius: 10px; overflow: hidden; background: var(--lacquer); border: 1px solid var(--lacquer-edge); color: var(--inst-text); }
@@ -461,6 +465,8 @@ b { font-weight: 500; }
 .out-look { flex: none; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 176px 176px; gap: 10px; margin-bottom: 22px; }
 /* The feel is as tall as The look's tiles (176 + 10 + 176), so the two groups weigh the same. */
 .out-feel { flex: none; height: 362px; display: grid; grid-template-columns: minmax(0, 200fr) minmax(198px, 288fr); gap: 10px; }
+/* Heat map alone (the walks-held build has no Journeys): the whole row, not half of it beside an empty column. */
+.out-feel.solo { grid-template-columns: minmax(0, 1fr); }
 .out-line { margin-top: 12px; }
 
 /* Tiles: white with a thin edge at rest, vivid gold on hover; gold inside a picture turns white on hover so it still shows. */

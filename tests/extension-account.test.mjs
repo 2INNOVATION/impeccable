@@ -28,6 +28,15 @@ describe('account sign-in flow', () => {
     );
   });
 
+  // The store reviewer's sign-in: the same request, sent to the server's reviewer page beside its token door only when
+  // asked; the server decides whether to take it.
+  it('asks for the reviewer’s sign-in only when told to', async () => {
+    const asked = (reviewer) => new URL(authorizeUrl({ endpoint: META.authorization_endpoint, issuer: ISSUER, redirectUri: REDIRECT, state: 's1', challenge: 'c', ...(reviewer === undefined ? {} : { reviewer }) }));
+    const door = (url) => `${url.origin}${url.pathname}`;
+    assert.deepEqual([door(asked(undefined)), door(asked(false)), door(asked(true)), asked(true).searchParams.get('client_id'), asked(true).searchParams.get('code_challenge_method')],
+      [META.authorization_endpoint, META.authorization_endpoint, `${ISSUER}/oauth/reviewer`, CLIENT_ID, 'S256']);
+  });
+
   const back = (query) => `${REDIRECT}?${new URLSearchParams(query)}`;
   const good = { code: 'code-0123456789', state: 's1', iss: ISSUER };
   for (const [label, returned, why] of [
@@ -68,6 +77,13 @@ describe('account sign-in flow', () => {
   ]) {
     it(`asks for ${scope}`, () => { assert.equal(readMetadata({ ...META, scopes_supported: listed }, ISSUER).scope, scope); });
   }
+
+  // The walks-held build starts no journeys and makes no personas: its sign-in never asks to, so the consent page never says it.
+  it('asks a build without walks for Live alone beyond who is signed in', () => {
+    const listed = ['account:read', 'personas:read', 'personas:create', 'outings:start', 'live:generate'];
+    assert.equal(readMetadata({ ...META, scopes_supported: listed }, ISSUER, { walks: false }).scope, 'account:read personas:read live:generate');
+    assert.equal(readMetadata({ ...META, scopes_supported: listed }, ISSUER).scope, 'account:read personas:read outings:start personas:create live:generate');
+  });
 
   for (const [issuer, unpacked, allowed] of [
     [PRODUCTION, false, true],
@@ -402,6 +418,40 @@ describe('account session', () => {
     assert.deepEqual(await session.signIn(), { ok: false, why: 'state' });
     assert.equal(sent.some((r) => r.url === META.token_endpoint), false);
     assert.equal(disk.size, 0);
+  });
+});
+
+// A copy loaded from the app's download, which Chrome doesn't update: told when a newer one is out, and sent only to a
+// page of our own.
+describe('a newer version for a copy Chrome won’t update', async () => {
+  const { keptNewer, newerFrom } = await import('../extension/account/update.js');
+  const SITE = 'https://impeccable.reviews';
+  const API = 'https://api.impeccable.style';
+  // As the server sends it: both links on the account's app host, the issuer's pair.
+  const APP = 'https://app.impeccable.style';
+  // Greptile on #1961: a kept answer is weighed again for the version installed now, so a copy updated in place is told
+  // nothing about the version it already is; another server's answer, or a stale one, is nothing to go on.
+  it('weighs a kept answer against the version installed now', () => {
+    const kept = { issuer: API, at: 1000, latest: { version: '1.5.0.2', url: `${APP}/app/-/extension/download` } };
+    const at = { issuer: API, now: 2000, every: 6 * 3600_000, site: SITE };
+    assert.deepEqual(keptNewer(kept, { ...at, version: '1.5.0.1' }), { version: '1.5.0.2', link: `${APP}/app/-/extension/download` });
+    assert.equal(keptNewer(kept, { ...at, version: '1.5.0.2' }), null, 'updated in place since: nothing to tell');
+    assert.equal(keptNewer(kept, { ...at, version: '1.5.0.1', issuer: 'https://api.impeccable-staging.style' }), undefined, 'another server’s');
+    assert.equal(keptNewer(kept, { ...at, version: '1.5.0.1', now: 1000 + 6 * 3600_000 }), undefined, 'older than six hours');
+  });
+
+  it('says a later version, linking the steps on our own app, else the download, and nowhere else', () => {
+    const latest = { version: '1.5.0.2', url: `${APP}/app/-/extension/download`, page: `${APP}/app/-/account?tab=plan#extension` };
+    assert.deepEqual(newerFrom(latest, '1.5.0.1', SITE, API), { version: '1.5.0.2', link: `${APP}/app/-/account?tab=plan#extension` });
+    assert.deepEqual(newerFrom({ ...latest, page: undefined }, '1.5.0', SITE, API), { version: '1.5.0.2', link: `${APP}/app/-/extension/download` });
+    assert.deepEqual(newerFrom({ ...latest, page: 'https://app.impeccable-staging.style/app/-/account' }, '1.5.0', 'https://impeccable-staging.style', 'https://api.impeccable-staging.style'), { version: '1.5.0.2', link: 'https://app.impeccable-staging.style/app/-/account' }, 'staging’s pair');
+    assert.deepEqual(newerFrom({ ...latest, page: 'http://app.localhost:8794/app/-/account' }, '1.5.0', 'http://localhost:8794', 'http://api.localhost:8794'), { version: '1.5.0.2', link: 'http://app.localhost:8794/app/-/account' }, 'this machine’s pair');
+    assert.equal(newerFrom({ ...latest, page: 'https://app.impeccable-staging.style/x', url: undefined }, '1.0', SITE, API), null, 'never another server’s app');
+    assert.equal(newerFrom(latest, '1.5.0.2', SITE, API), null, 'the same version');
+    assert.equal(newerFrom(latest, '1.10.0', SITE, API), null, 'an older one, by number not text');
+    assert.equal(newerFrom({ ...latest, page: 'https://evil.example/steps', url: 'https://evil.example/x.zip' }, '1.0', SITE, API), null, 'never off our own hosts');
+    assert.equal(newerFrom({ ...latest, version: '2.0 beta' }, '1.0', SITE, API), null, 'a version that isn’t one');
+    assert.equal(newerFrom(null, '1.0', SITE, API), null);
   });
 });
 

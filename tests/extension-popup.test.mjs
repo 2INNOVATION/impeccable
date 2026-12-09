@@ -876,13 +876,13 @@ for (const [label, marks, named] of [['said No at step 2', { 2: 'no', 3: 'no' },
 }
 
 // Catches (REN-2331): the delighted face on a walk whose persona didn't get through.
-for (const [label, outcome, mood] of [['got through', { finished: true, issues: [] }, 'delighted'], ['with friction', { finished: true, issues: [{ n: 1 }] }, 'confused'], ['got partway', { finished: false, issues: [] }, 'confused']]) {
+for (const [label, outcome, mood, heading] of [['got through', { finished: true, issues: [] }, 'delighted', / got through\.$/], ['with friction', { finished: true, issues: [{ n: 1 }] }, 'confused', / got through, with friction\.$/], ['got partway', { finished: false, issues: [] }, 'confused', / got partway\.$/], ['ran out of time', { finished: false, issues: [], outOfTime: true }, 'confused', / ran out of time\.$/]]) {
   test(`the side panel's ending shows ${mood} when the persona ${label}`, async () => {
     const { reduce } = await import('../extension/walks/view.js');
     const ended = [{ type: 'opened', name: 'Mira', tab: 7 }, { type: 'finish', outcome }].reduce(reduce, STUBS.waiting);
     const h = await sidePanel({ view: ended, status: signedIn, tab: 7 });
     assert.equal(h.app.querySelector('div.end')?.querySelector('span.face')?.attributes['data-mood'], mood);
-    assert.match(h.app.querySelector('div.end')?.querySelector('[role="status"]')?.textContent ?? '', { delighted: / got through\.$/, confused: outcome.finished ? / got through, with friction\.$/ : / got partway\.$/ }[mood]);
+    assert.match(h.app.querySelector('div.end')?.querySelector('[role="status"]')?.textContent ?? '', heading);
   });
 }
 
@@ -2199,6 +2199,38 @@ test('the store build’s side panel opens the signed-out home once production o
   assert.match(words(h.body), /Before you ship.*Sign in with Pro/s);
 });
 
+// The walks-held store build (REN-3192's fallback): signed in with Pro, Scan is home with the account's cog; signed out,
+// the invite names Live alone.
+test('the walks-held store build makes Scan home when signed in, and invites to Live alone', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'impeccable-held-'));
+  stages.push(dir);
+  stageStore(SOURCE, path.join(dir, 'extension'), { walks: false });
+  const root = path.join(dir, 'extension');
+  const pro = await sidePanel({ view: STUBS['signed-out'], status: { ok: true, available: true, signedIn: true, pro: true, email: 'dana@example.com' }, root });
+  assert.equal(pro.body.dataset.screen, 'scan');
+  assert.ok(pro.app.querySelector('[data-act="settings"]'), 'the account’s cog');
+  assert.equal(pro.app.querySelector('[data-act="back"]'), null, 'nowhere to go back to');
+  // The cog opens the account there too: Sign out and Having problems? (Greptile on #1966).
+  await pro.press('settings');
+  assert.deepEqual(pro.acts().filter((act) => act === 'help' || act === 'sign-out'), ['help', 'sign-out']);
+  // Scan is home, so a newer version's line is said there (Greptile on #1966).
+  const updated = await sidePanel({ view: STUBS['signed-out'], status: { ok: true, available: true, signedIn: true, pro: true, email: 'dana@example.com', update: { version: '1.5.0.2', link: 'https://app.impeccable.style/app/-/account?tab=plan#extension' } }, root });
+  assert.equal(updated.body.dataset.screen, 'scan');
+  const line = updated.app.querySelector('[data-update]');
+  assert.ok(line, 'the newer version’s line');
+  assert.equal(line.children.find((child) => child?.tagName === 'A')?.attributes.href, 'https://app.impeccable.style/app/-/account?tab=plan#extension');
+  const out = await sidePanel({ view: STUBS['signed-out'], status: { ok: true, available: true, signedIn: false }, root });
+  assert.match(words(out.body), /Live redesigns what you point at, and it learns your taste/);
+  assert.doesNotMatch(words(out.body), /personas try your app|your agent works/);
+  // Heat map alone takes the whole row: no empty column where Journeys would be (Greptile on #1966).
+  assert.ok(out.app.querySelector('.out-feel').className.includes('solo'));
+  // While production offers no sign-in, no Pro at all: the detector and the cog alone (REN-3177).
+  const off = await sidePanel({ view: STUBS['signed-out'], status: { ok: true, available: false }, root });
+  assert.equal(off.body.dataset.screen, 'terminal');
+  assert.deepEqual(off.acts(), ['settings']);
+  assert.doesNotMatch(words(off.body), PRO);
+});
+
 test('the Firefox popup shows no sign-in and no Pro', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'impeccable-firefox-'));
   stages.push(dir);
@@ -2232,6 +2264,60 @@ test('a failed sign-in says when it is this copy of the extension, and try again
 
 // Catches Scan alone for good after a reload: the panel's first status came before a cold server answered, and the
 // panel took "not heard" as "no sign-in" and never asked again.
+// Greptile on #1961: a newer version found on a later look, or gone again, changed nothing on the home screen, and a
+// line left behind opened nothing. The line comes and goes with the worker's word, and opens the link it was drawn with.
+test('the side panel shows a newer version when a later look finds one, takes it away when it goes, and opens its own link', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const status = { ...signedIn, pro: true };
+  const h = await sidePanel({ view: STUBS.idle, status, personas: [{ name: 'Mira', role: '', slug: 'mira' }] });
+  const look = async () => { t.mock.timers.tick(2500); await h.focus(); for (let n = 0; n < 5; n += 1) await tick(); };
+  const line = () => h.app.querySelector('[data-update]');
+  assert.equal(line(), null);
+  status.update = { version: '1.5.0.2', link: 'https://app.impeccable.style/app/-/account?tab=plan#extension' };
+  await look();
+  assert.ok(line(), 'shown once a look finds it');
+  const link = line().children.find((child) => child?.tagName === 'A');
+  delete status.update;
+  await look();
+  assert.equal(line(), null, 'gone once the worker no longer says it');
+  for (const click of link.listeners.click) click({ preventDefault() {} });
+  assert.equal(h.opened.at(-1).url, 'https://app.impeccable.style/app/-/account?tab=plan#extension', 'a line drawn before opens its own link');
+});
+
+// Greptile on #1961: a newer version found while the person writes in Make a persona redrew the screen and took the
+// description box from under them. Nothing is redrawn for it while a text field has focus.
+test('the side panel keeps the person’s typing when a newer version is found while they write', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const status = { ...signedIn, pro: true };
+  const h = await sidePanel({ view: STUBS.idle, status, personas: [{ name: 'Mira', role: '', slug: 'mira' }] });
+  await h.press('make-persona');
+  const box = h.app.querySelector('textarea');
+  box.focus();
+  status.update = { version: '1.5.0.2', link: 'https://app.impeccable.style/app/-/account?tab=plan#extension' };
+  t.mock.timers.tick(2500);
+  await h.focus();
+  for (let n = 0; n < 5; n += 1) await tick();
+  assert.equal(h.app.querySelector('textarea'), box, 'the same box, still theirs');
+});
+
+// Greptile on #1961: a newer version found while the person typed in the home's task box was kept but never drawn,
+// since later answers saw no change. It's drawn on the next answer that comes while they aren't typing.
+test('the side panel draws a newer version found while the person typed, once they stop', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const status = { ...signedIn, pro: true };
+  const h = await sidePanel({ view: STUBS.idle, status, personas: [{ name: 'Mira', role: '', slug: 'mira' }] });
+  const look = async () => { t.mock.timers.tick(2500); await h.focus(); for (let n = 0; n < 5; n += 1) await tick(); };
+  const box = h.app.querySelector('textarea');
+  box.focus();
+  status.update = { version: '1.5.0.2', link: 'https://app.impeccable.style/app/-/account?tab=plan#extension' };
+  await look();
+  assert.equal(h.app.querySelector('[data-update]'), null, 'held back while they type');
+  // They stop typing: focus goes to a button.
+  h.app.querySelector('[data-act="settings"]').focus();
+  await look();
+  assert.ok(h.app.querySelector('[data-update]'), 'drawn once they stop');
+});
+
 test('the side panel shows Scan while sign-in is not known, asks again by itself, and then offers Sign in with Pro', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const status = { ok: true, available: false, undecided: true };
@@ -2284,6 +2370,20 @@ async function optionsPage(answer, { sites = [] } = {}) {
   return { el, sent, written };
 }
 const PRODUCTION_STATUS = { ok: true, available: true, signedIn: false, server: 'https://api.impeccable.style', unpacked: true };
+
+// The store reviewer's way in: a small link in Options, only while signed out and the server says its reviewer sign-in
+// is open, asking for the reviewer's sign-in. Outside a review window, signed-out people see nothing new.
+test('Options offers the store reviewer’s sign-in only during a review window, and asks the worker for it', async () => {
+  const REVIEW = { ...PRODUCTION_STATUS, reviewer: true };
+  const page = await optionsPage((msg) => (msg.account === 'sign-in' ? { ok: false, why: 'cancelled' } : REVIEW));
+  assert.deepEqual([page.el('btn-reviewer').hidden, page.el('btn-reviewer').textContent], [false, 'Chrome Web Store reviewer? Sign in here']);
+  await page.el('btn-reviewer').listeners.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(page.sent.filter((m) => m.account === 'sign-in'))), [{ account: 'sign-in', reviewer: true }]);
+  const normal = await optionsPage(() => PRODUCTION_STATUS);
+  const signedIn = await optionsPage(() => ({ ...REVIEW, signedIn: true, email: 'r@example.com' }));
+  const off = await optionsPage(() => ({ ok: true, available: false, reviewer: true }));
+  assert.deepEqual([normal.el('btn-reviewer').hidden, signedIn.el('btn-reviewer').hidden, off.el('btn-reviewer').hidden], [true, true, true]);
+});
 
 // Greptile on #1932: Options' Remove wrote the list from its own page, and could undo an Always allow saved meanwhile,
 // or be undone by one. It asks the worker, the list's one writer, and writes nothing itself.
