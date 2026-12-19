@@ -596,7 +596,9 @@ test('the side panel’s home asks what the persona should get done, shows an ex
   const h = await sidePanel({ view: STUBS.idle, status: signedIn, personas: [{ name: 'Milo', role: 'A gamer', about, slug: 'milo', mine: true, face: 'https://impeccable.reviews/m.jpg' }, { name: 'Maya', role: 'A 19-year-old student', slug: 'default:maya', default: true }] });
   assert.equal(h.body.dataset.screen, 'home');
   const text = (selector) => h.app.querySelector(selector)?.textContent;
-  assert.deepEqual([text('.goal-q em'), text('.example .bubble'), text('.who .label')], ['try to get done', 'Find a pair of wireless headphones and check its return policy.', 'Pick a persona'], 'the question’s marked words, the example task and the label');
+  assert.deepEqual([text('.goal-q em'), text('.example .bubble'), text('.who .label')], ['try', 'Find a pair of wireless headphones and check its return policy.', 'Pick a persona'], 'the question’s marked words, the example task and the label');
+  const { COPY } = await import('../extension/walks/panel/copy.js');
+  assert.deepEqual(COPY.home.goal('Dmitry'), ['What should Dmitry ', 'try', ' on your site?'], 'a name holding the marked word leaves the question whole, with only its own word marked');
   const line = () => h.app.querySelector('.who-about');
   const more = () => h.app.querySelector('[data-act="about-more"]');
   const folded = () => 'hidden' in h.app.querySelector('.cast-wrap').attributes;
@@ -917,7 +919,7 @@ for (const [label, marks, named] of [['said No at step 2', { 2: 'no', 3: 'no' },
 }
 
 // Catches (REN-2331): the delighted face on a walk whose persona didn't get through.
-for (const [label, outcome, mood, heading] of [['got through', { finished: true, issues: [] }, 'delighted', / got through\.$/], ['with friction', { finished: true, issues: [{ n: 1 }] }, 'confused', / got through, with friction\.$/], ['got partway', { finished: false, issues: [] }, 'confused', / got partway\.$/], ['ran out of time', { finished: false, issues: [], outOfTime: true }, 'confused', / ran out of time\.$/]]) {
+for (const [label, outcome, mood, heading] of [['got through', { finished: true, issues: [] }, 'delighted', / got through\.$/], ['with friction', { finished: true, issues: [{ n: 1 }] }, 'confident', / got through, with friction\.$/], ['got partway', { finished: false, issues: [] }, 'confused', / got partway\.$/], ['ran out of time', { finished: false, issues: [], outOfTime: true }, 'confused', / ran out of time\.$/]]) {
   test(`the side panel's ending shows ${mood} when the persona ${label}`, async () => {
     const { reduce } = await import('../extension/walks/view.js');
     const ended = [{ type: 'opened', name: 'Mira', tab: 7 }, { type: 'finish', outcome }].reduce(reduce, STUBS.waiting);

@@ -1269,7 +1269,7 @@ function home() {
   box.value = pre.task;
   const send = () => { hush(); pre.task = (box.value ?? pre.task).trim(); if (pre.task) void plan(); else box.focus(); };
   box.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); send(); } });
-  const [before, after] = COPY.home.goal(person.name).split(COPY.home.goalMarked);
+  const [before, marked, after] = COPY.home.goal(person.name);
   return [
     top(hereUrl, { tools: true, back: leaveJourneys, act: 'out-back' }),
     // What to do first: the question, and an example of a task as if typed. Then who does it: the picked persona's
@@ -1278,7 +1278,7 @@ function home() {
     el('div', { class: 'home-body' },
       el('div', { class: 'gap gap-top' }),
       el('div', { class: 'goal' },
-        el('h2', { class: 'goal-q' }, before, el('em', { text: COPY.home.goalMarked }), after),
+        el('h2', { class: 'goal-q' }, before, el('em', { text: marked }), after),
         el('div', { class: 'example' }, el('span', { class: 'label', text: COPY.home.example }), el('p', { class: 'bubble', text: COPY.home.exampleTask }))),
       el('div', { class: 'gap gap-mid' }),
       el('div', { class: 'who' },
@@ -1734,13 +1734,14 @@ const found = () => (view.outcome ? view.outcome.issues.length : view.steps.filt
 const resultsUrl = () => view.outcome?.replayUrl ?? walkUrl;
 
 /**
- * The end screen's face, as the web's outcomes have it (REN-2331, src/app-rpc/walk-outcome.ts): got through is
- * delighted, with friction or got partway is confused. No verdict (no boolean `finished`) is no mood.
+ * The end screen's face: got through is delighted; got through with friction is calm (confident), never the frown
+ * that reads as a crash; got partway or out of time is confused. No verdict (no boolean `finished`) is no mood.
  */
+const ENDING_MOOD = { through: 'delighted', friction: 'confident' };
 function mood(state) {
   if (state === 'failed') return 'confused';
   const ending = state === 'done' ? verdict() : null;
-  return ending === 'through' ? 'delighted' : ending ? 'confused' : 'neutral';
+  return ending ? (ENDING_MOOD[ending] ?? 'confused') : 'neutral';
 }
 
 /** A finished walk's outcome, as the web names it: through, friction or partway (out of time, where its time limit ended it); null with no verdict. */
