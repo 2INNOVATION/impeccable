@@ -4356,6 +4356,25 @@ describe('walk worker', () => {
       await ops.writes({ open: false });
       assert.deepEqual(await tried('mouse', { action: 'click', x: 16, y: 1, ...marked('delete') }), { asked: ['delete', false], told: [], done: 'Declined', pressed: false }, 'the server’s question, no item');
       assert.deepEqual(await tried('mouse', { action: 'click', x: 1, y: 1, item: 'Add the Pothos to basket', ...marked('pay') }, 'yes'), { asked: null, told: [], done: 'NotAllowed', pressed: false }, 'the server’s pay, by its mark');
+      // A button named past the 40 characters `submitsAt` reads, in no row that can be told: its own words say what it
+      // is, so the server's question is put. Words that are in neither its name nor a row still hold it, and so does a
+      // clickable box that is no button, whose words can be many rows'.
+      const long = 'Delete all the finished to-dos from our shared family list';
+      for (const [label, x, made, item, held] of [
+        ['its own long name', 30, node('button', long, { type: 'button' }), long, false],
+        ['a long aria-label', 31, node('div', '×', { role: 'button', 'aria-label': long }), long, false],
+        ['an icon in it', 34, node('svg', '', { role: 'img' }, node('button', long, { type: 'button' }), false), long, false],
+        ['another item than the long name says', 32, node('button', long, { type: 'button' }), 'Delete Calathea', true],
+        ['a clickable box, no button', 33, node('div', `Calathea Delete Pothos Delete ${long}`, { onclick: '' }), 'Delete Calathea', true],
+      ]) {
+        at[x] = made;
+        assert.deepEqual(await tried('mouse', { action: 'click', x, y: 1, item, ...marked('delete') }, 'yes'), held ? { asked: null, told: [], done: 'NotAllowed', pressed: false } : { asked: ['delete', false], told: [], done: true, pressed: true }, label);
+      }
+      await ops.writes({ open: false });
+      // So does the extension's own question, for a button whose short label says less than its long text.
+      at[35] = node('button', long, { type: 'button', 'aria-label': 'Delete' });
+      assert.deepEqual((await tried('mouse', { action: 'click', x: 35, y: 1, item: long })).asked, ['send', true], 'a short label on a long text');
+      assert.equal((await tried('mouse', { action: 'click', x: 35, y: 1, item: 'Delete Calathea' })).done, 'NotAllowed', 'a short label on a long text, another item');
       /** Starts the deed, lets `change` move the page once it is asked, says Yes: whether it was done, and pressed. */
       const yesAfter = async (op, req, change) => {
         const from = sent.length;
@@ -4399,6 +4418,15 @@ describe('walk worker', () => {
       const hitAs = (from, to) => () => { answers['DOM.getNodeForLocation'] = (p) => (p.x === from ? { backendNodeId: to, frameId: 'main' } : hits(p)); return () => { answers['DOM.getNodeForLocation'] = hits; }; };
       assert.deepEqual(await yesAfter('mouse', { action: 'click', x: 17, y: 1 }, hitAs(17, 18)), HELD, 'the other like button in a box');
       assert.deepEqual(await yesAfter('mouse', { action: 'click', x: 17, y: 1 }, () => undefined), DONE, 'the same button in a box');
+      // A long name in no row, asked by the server: the same node renamed after the Yes is another item.
+      const longDelete = { action: 'click', x: 30, y: 1, item: long, ...marked('delete') };
+      assert.deepEqual(await yesAfter('mouse', longDelete, () => undefined), DONE, 'the same long name');
+      assert.deepEqual(await yesAfter('mouse', longDelete, () => { at[30].innerText = at[30].textContent = 'Delete all the finished to-dos from the list you share with work'; }), HELD, 'another long name');
+      // So is one whose short label stays while its long text changes: `said` alone can't tell.
+      at[35].innerText = at[35].textContent = long;
+      const shortLabel = { action: 'click', x: 35, y: 1, item: long };
+      assert.deepEqual(await yesAfter('mouse', shortLabel, () => undefined), DONE, 'the same long text under a short label');
+      assert.deepEqual(await yesAfter('mouse', shortLabel, () => { at[35].innerText = at[35].textContent = 'Delete all the finished to-dos from the list you share with work'; }), HELD, 'another long text under the same short label');
       // A row whose relative times and counts move by themselves is the same row on the same node; another node whose row
       // differs only there is another item, and so is the same node whose clock time, duration or bare number changed.
       const fern = (when) => node('li', `Fern\nwatered ${when}\n5 likes\nEdit Delete`, {}, null, false);
@@ -4834,6 +4862,34 @@ describe('walk worker', () => {
       } finally {
         Object.assign(chrome.debugger, { attach, sendCommand });
         chrome.tabs.get = get;
+      }
+    });
+  }
+
+  // Catches a page that stopped answering keeping the walk as it lets go: every later journey was refused its tab.
+  for (const [how, end] of [['the server closes it', ({ ops }) => ops.close()], ['the person presses Stop', ({ command }) => command('stop')]]) {
+    it(`lets go of a tab whose page stopped answering when ${how}, and the next journey opens`, async () => {
+      const walking = await walked();
+      const { ops, dispatch, rearm } = walking;
+      const { sendCommand, detach } = chrome.debugger;
+      const next = async () => {
+        rearm();
+        dispatch({ type: 'handoff', handoff: { persona: { name: 'Mira', role: '' }, errand: { name: '', goal: 'Look around.', doneWhen: [] }, site: 'http://localhost:3000' } });
+        return (await ops.open({ url: 'http://localhost:3000/', name: 'Mira' })).value.tabId;
+      };
+      await ops.close();
+      const stuck = await next();
+      const left = [];
+      chrome.debugger.detach = async (target) => { left.push(target.tabId); return detach?.(target); };
+      chrome.debugger.sendCommand = () => new Promise(() => {});
+      try {
+        const ended = await Promise.race([end(walking).then(() => 'ended'), new Promise((resolve) => { setTimeout(resolve, 6000, 'still holding the tab').unref(); })]);
+        chrome.debugger.sendCommand = sendCommand;
+        assert.deepEqual([ended, left], ['ended', [stuck]]);
+        assert.ok(await next());
+      } finally {
+        Object.assign(chrome.debugger, { sendCommand, detach });
+        await ops.close();
       }
     });
   }
